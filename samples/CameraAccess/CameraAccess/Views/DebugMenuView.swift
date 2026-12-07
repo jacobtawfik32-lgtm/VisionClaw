@@ -35,9 +35,7 @@ struct DebugMenuView: View {
             .background(.secondary)
             .clipShape(Circle())
             .shadow(radius: 4)
-        }
-        .accessibilityLabel("Debug menu")
-        .accessibilityIdentifier("debug_menu_button")
+        }.accessibilityIdentifier("debug_menu_button")
         Spacer()
       }
       .padding(.trailing)
