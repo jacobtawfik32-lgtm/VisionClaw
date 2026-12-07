@@ -1,4 +1,6 @@
+import Foundation
 import SwiftUI
+import AVFoundation
 
 /// Reachability of the hosted gateway, resolved by an actual authenticated
 /// request. "Configured" and "working" are different things -- a wrong token
@@ -63,6 +65,9 @@ struct SettingsView: View {
   var body: some View {
     NavigationView {
       Form {
+        Section("Ronie Go") {
+          NavigationLink("Ask Ronie", destination: RonieChatView())
+        }
         Section(header: Text("Gemini Live"), footer: Text("Camera and microphone data go directly to Google during a live session. Gemini API use requires age 18+. The key stays in memory until you quit. Leave blank for camera preview.")) {
           SecureField("Gemini API key", text: $geminiAPIKey)
             .textInputAutocapitalization(.never)
@@ -191,5 +196,169 @@ struct SettingsView: View {
     settings.speakerOutputEnabled = speakerOutputEnabled
     settings.videoStreamingEnabled = videoStreamingEnabled
     settings.proactiveNotificationsEnabled = proactiveNotificationsEnabled
+  }
+}
+
+private struct RonieChatView: View {
+  @State private var pairingCode = ""
+  @State private var prompt = ""
+  @State private var answer = ""
+  @State private var failure: String?
+  @State private var request: Task<Void, Never>?
+  @State private var speech = AVSpeechSynthesizer()
+
+  var body: some View {
+    Form {
+      Section("Pair with your Ronie server") {
+        SecureField("Paste Ronie pairing code", text: $pairingCode)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+      }
+      Section("Ask Ronie") {
+        TextField("Your question", text: $prompt, axis: .vertical)
+        Button("Send") { send() }
+          .disabled(request != nil || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pairingCode.isEmpty)
+        if request != nil {
+          ProgressView()
+          Button("Cancel") { request?.cancel() }
+        }
+      }
+      if let failure {
+        Text(failure).foregroundStyle(.red)
+      }
+      if !answer.isEmpty {
+        Section("Answer") {
+          Text(answer).textSelection(.enabled)
+          Button("Read aloud") {
+            speech.stopSpeaking(at: .immediate)
+            speech.speak(AVSpeechUtterance(string: answer))
+          }
+        }
+      }
+    }
+    .navigationTitle("Ronie Go")
+    .onDisappear {
+      request?.cancel()
+      speech.stopSpeaking(at: .immediate)
+    }
+  }
+
+  private func send() {
+    let question = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    let code = pairingCode
+    answer = ""
+    failure = nil
+    request = Task { @MainActor in
+      defer { request = nil }
+      do {
+        answer = try await RonieBrain.ask(question, pairingCode: code)
+      } catch {
+        if !Task.isCancelled {
+          failure = (error as? RonieBrain.Failure)?.errorDescription ?? "Could not reach the Ronie server."
+        }
+      }
+    }
+  }
+}
+
+private enum RonieBrain {
+  struct Pairing: Decodable {
+    let app: String
+    let token: String
+    let url: String
+  }
+
+  enum Failure: LocalizedError {
+    case pairing, rejected, response, timeout
+
+    var errorDescription: String? {
+      switch self {
+      case .pairing: return "Paste a Ronie pairing code with a secure WebSocket address (wss://)."
+      case .rejected: return "The Ronie server rejected the connection. Check the pairing code."
+      case .response: return "The Ronie server could not answer this question."
+      case .timeout: return "The Ronie server took too long to answer."
+      }
+    }
+  }
+
+  static func ask(_ prompt: String, pairingCode: String) async throws -> String {
+    guard let pairing = try? JSONDecoder().decode(Pairing.self, from: Data(pairingCode.utf8)),
+          pairing.app == "ronie", !pairing.token.isEmpty,
+          var endpoint = URLComponents(string: pairing.url),
+          endpoint.scheme?.lowercased() == "wss", endpoint.host != nil,
+          endpoint.user == nil, endpoint.password == nil,
+          endpoint.query == nil, endpoint.fragment == nil else {
+      throw Failure.pairing
+    }
+    endpoint.path = endpoint.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    endpoint.path = endpoint.path.isEmpty ? "/ws/phone" : "/\(endpoint.path)/ws/phone"
+    guard let url = endpoint.url else { throw Failure.pairing }
+
+    let socket = URLSession.shared.webSocketTask(with: url)
+    socket.resume()
+    defer { socket.cancel(with: .normalClosure, reason: nil) }
+
+    return try await withTaskCancellationHandler {
+      try await withThrowingTaskGroup(of: String.self) { group in
+        group.addTask {
+          let hello = UUID().uuidString
+          try await send(socket, "hello", id: hello, payload: [
+            "role": "phone", "device": "iPhone", "token": pairing.token
+          ])
+          let welcome = try await receive(socket, id: hello)
+          guard welcome["type"] as? String == "welcome" else { throw Failure.rejected }
+
+          let question = UUID().uuidString
+          try await send(socket, "llm.request", id: question, payload: [
+            "task": "general", "prompt": prompt
+          ])
+          let response = try await receive(socket, id: question)
+          guard response["type"] as? String == "llm.response",
+                let payload = response["payload"] as? [String: Any],
+                let text = payload["text"] as? String, !text.isEmpty else {
+            throw Failure.response
+          }
+          return text
+        }
+        group.addTask {
+          try await Task.sleep(for: .seconds(45))
+          throw Failure.timeout
+        }
+        defer {
+          socket.cancel(with: .normalClosure, reason: nil)
+          group.cancelAll()
+        }
+        guard let result = try await group.next() else { throw Failure.response }
+        return result
+      }
+    } onCancel: {
+      socket.cancel(with: .goingAway, reason: nil)
+    }
+  }
+
+  private static func send(
+    _ socket: URLSessionWebSocketTask, _ type: String, id: String, payload: [String: String]
+  ) async throws {
+    let envelope: [String: Any] = [
+      "v": 1, "type": type, "id": id, "ts": Date().timeIntervalSince1970, "payload": payload
+    ]
+    let data = try JSONSerialization.data(withJSONObject: envelope)
+    try await socket.send(.string(String(decoding: data, as: UTF8.self)))
+  }
+
+  private static func receive(_ socket: URLSessionWebSocketTask, id: String) async throws -> [String: Any] {
+    while true {
+      let message: URLSessionWebSocketTask.Message
+      do {
+        message = try await socket.receive()
+      } catch {
+        if socket.closeCode.rawValue == 4401 { throw Failure.rejected }
+        throw error
+      }
+      guard case .string(let text) = message,
+            let envelope = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+            envelope["id"] as? String == id else { continue }
+      return envelope
+    }
   }
 }
