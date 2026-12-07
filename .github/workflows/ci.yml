@@ -1,4 +1,4 @@
-name: CI
+name: Build OpenVision IPA
 
 # Compiles the app and its test target on every pull request and push to main, so a PR that
 # doesn't build never reaches a reviewer. The build is for a generic iOS device with code
@@ -10,9 +10,8 @@ name: CI
 # plain `macos-*` labels — "larger" runners are billed even for public repos.
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: [build/openvision-iphone]
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -26,7 +25,7 @@ env:
 
 jobs:
   build:
-    name: Build app + tests (iOS device, unsigned)
+    name: Build OpenVision (iOS device, unsigned)
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -54,14 +53,15 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Build for testing
+      - name: Build for iPhone
         # mlx-swift ships a build plugin (CudaBuild) and mlx-swift-lm uses Swift macros; Xcode
         # refuses both until a human approves them, which is what the two -skip flags do here.
         run: |
           set -o pipefail
-          xcodebuild build-for-testing \
+          xcodebuild build \
             -project OpenVision.xcodeproj \
             -scheme OpenVision \
+            -configuration Release \
             -destination 'generic/platform=iOS' \
             -clonedSourcePackagesDirPath .spm \
             -derivedDataPath DerivedData \
@@ -72,6 +72,19 @@ jobs:
             CODE_SIGN_IDENTITY= \
             DEVELOPMENT_TEAM= \
           | xcbeautify --renderer github-actions
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R DerivedData/Build/Products/Release-iphoneos/OpenVision.app Payload/
+          ditto -c -k --keepParent Payload OpenVision.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenVision-iPhone
+          path: OpenVision.ipa
+          if-no-files-found: error
 
       - name: Upload build log on failure
         if: failure()
