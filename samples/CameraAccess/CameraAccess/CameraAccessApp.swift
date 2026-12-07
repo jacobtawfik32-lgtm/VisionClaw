@@ -70,7 +70,7 @@ struct VisionRootView: View {
 }
 
 /// The full app when the glasses SDK is present: the same camera-first stream
-/// view, plus the registration overlay and mock-device debug menu that only
+/// view, plus the registration callback and mock-device debug menu that only
 /// make sense with the SDK available.
 private struct GlassesCapableRootView: View {
   let wearables: WearablesInterface
@@ -88,6 +88,7 @@ private struct GlassesCapableRootView: View {
 
   var body: some View {
     StreamSessionView(wearables: wearables, wearablesVM: viewModel)
+      .modifier(WearablesRegistrationCallback(viewModel: viewModel))
       // Show error alerts for view model failures
       .alert("Error", isPresented: $viewModel.showError) {
         Button("OK") { viewModel.dismissError() }
@@ -102,8 +103,5 @@ private struct GlassesCapableRootView: View {
         DebugMenuView(debugMenuViewModel: debugMenuViewModel)
       }
       #endif
-
-    // Registration view handles the flow for connecting to the glasses via Meta AI
-    RegistrationView(viewModel: viewModel)
   }
 }
